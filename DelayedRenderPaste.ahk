@@ -1,5 +1,4 @@
-#SingleInstance
-#Requires AutoHotkey v2+
+#Requires AutoHotkey v2.0
 
 /*
 ================================================================================
@@ -76,6 +75,7 @@ Thread "Interrupt", 0
     var3 := "Clipboard text three.`n"
     var4 := "Clipboard text four.`n"
 
+    loop 30 {
     start := A_TickCount
     ok := DRPaste.Paste(var1, var2, var3, var4)
     total := A_TickCount - start
@@ -89,12 +89,15 @@ Thread "Interrupt", 0
         report .= "Total: " total " ms`n"
     else
         report .= "Stopped: item " (DRPaste.timings.Length + 1) " was never requested`n"
+    if !ok && DRPaste.lastError != ""
+        report .= "Last error: " DRPaste.lastError "`n"
 
     ; SendText types the text literally (no hotkey symbols like ^ or + get
     ; interpreted), and each `n is sent as Enter, so the report appears as
     ; separate lines right after the pasted text. Typing is fine here since
     ; this is just debug output and doesn't use the clipboard at all.
-    SendText report
+    drPaste.Paste(report)
+    }
 }
 
 
@@ -149,42 +152,74 @@ class DRPaste {
     static Paste(texts*) {
         this.timings := []
 
-        ; Save the user's clipboard once (all formats: text, images, files...).
-        bak := ClipboardAll()
+        bak := this.BackupClipboard()
 
         ok := true
-        for text in texts {
-            ; Stop at the first string the app never asked for. Carrying on
-            ; could paste the remaining strings in the wrong order.
-            if !(ok := this.PasteOne(text))
-                break
+        try {
+            for text in texts {
+                if !(ok := this.PasteOneSafe(text))
+                    break
+            }
+        } catch MemoryError as e {
+            ok := false
+            this.lastError := e  ; inspect later, e.g. e.Message, e.Stack
+        } finally {
+            if IsObject(bak)
+                this.RestoreClipboard(bak)
         }
-
-        ; Restore the user's clipboard. If the target app is still in the
-        ; middle of reading the last string (clipboard still open), AHK keeps
-        ; retrying for up to A_ClipboardTimeout (default 1000 ms), so this
-        ; won't clobber a paste in progress.
-        A_Clipboard := bak
         return ok
+    }
+
+    static PasteOneSafe(text, attempts := 3) {
+        Loop attempts {
+            try {
+                return this.PasteOne(text)
+            } catch MemoryError {
+                if A_Index = attempts
+                    throw        ; give up, handled in Paste()
+                Sleep 200 * A_Index  ; give the system a moment to free memory
+            }
+        }
+    }
+
+    static BackupClipboard(attempts := 5, delay := 50) {
+        Loop attempts {
+            try {
+                return ClipboardAll()
+            } catch Error {
+                Sleep delay * A_Index  ; 50, 100, 150 ms...
+            }
+        }
+        return ""  ; gave up
+    }
+
+    static RestoreClipboard(bak, attempts := 5, delay := 50) {
+        Loop attempts {
+            try {
+                A_Clipboard := bak
+                return true
+            } catch Error {
+                Sleep delay * A_Index
+            }
+        }
+        return false
     }
 
     ; --------------------------------------------------------------------------
     ; Promise one string on the clipboard, send ^v, and wait until the target
     ; app actually asks for it. Returns true if it did within the timeout.
     ; --------------------------------------------------------------------------
-    static PasteOne(text, timeout := 3000) {
-        ; Windows clipboard text is expected to use CRLF line endings. Notepad
-        ; accepts a bare `n, but Outlook (and some other apps) ignore it, which
-        ; is why everything ended up on one line there. Normalize every line
-        ; ending to `r`n: first turn existing `r`n into `n so they don't
-        ; become `r`r`n, then turn every `n into `r`n.
-        this.text := StrReplace(StrReplace(text, "`r`n", "`n"), "`n", "`r`n")
-        this.rendered := false
+    static PasteOne(text, timeout := 3000, settle := 80) {
 
-        ; Open the clipboard with our script window as the owner. Only one
-        ; program can have it open at a time, so if the app is still reading
-        ; the previous string, this fails and we retry. That retry is what
-        ; keeps us from changing the clipboard during the previous paste.
+        this.lastError := ""
+        this.text := StrReplace(StrReplace(text, "`r`n", "`n"), "`n", "`r`n")
+        ; (removed: this.text := text, which undid the line above)
+        this.rendered := false
+        this.renderedByTarget := false
+        try this.targetPid := WinGetPID("A")
+        catch
+            this.targetPid := 0
+
         t0 := A_TickCount
         while !DllCall("OpenClipboard", "Ptr", A_ScriptHwnd) {
             if (A_TickCount - t0) > 1000
@@ -192,37 +227,34 @@ class DRPaste {
             Sleep 5
         }
 
-        ; EmptyClipboard clears it and makes our window the owner, which is
-        ; required for Windows to send us WM_RENDERFORMAT later.
         DllCall("EmptyClipboard")
-
-        ; The promise: format 13 (CF_UNICODETEXT) with a NULL handle = "I have
-        ; Unicode text, ask me for it." Apps asking for plain CF_TEXT also
-        ; work, because Windows converts from CF_UNICODETEXT automatically
-        ; (and asks us to render it first).
         DllCall("SetClipboardData", "UInt", 13, "Ptr", 0)
 
-        ; The hint formats get real data (not a promise), since we don't want
-        ; anyone asking us to render them. Their content doesn't matter, so
-        ; each gets a 4-byte zero-filled block. GlobalAlloc flag 0x42 = GHND
-        ; (movable + zero-initialized), which is what the clipboard expects.
-        ; Once given to SetClipboardData, the memory belongs to Windows and
-        ; must not be freed by us.
         for fmt in this.skipFmts
             DllCall("SetClipboardData", "UInt", fmt
                   , "Ptr", DllCall("GlobalAlloc", "UInt", 0x42, "UPtr", 4, "Ptr"))
 
-        ; Close it so the target app can open it when it processes ^v.
         DllCall("CloseClipboard")
 
         this.sendTick := A_TickCount
         Send "^v"
 
-        ; Wait for OnRender to flip this.rendered. AHK's Sleep keeps
-        ; processing window messages, so OnRender can run during this loop.
-        while !this.rendered && (A_TickCount - this.sendTick) < timeout
+        ok := false
+        while (A_TickCount - this.sendTick) < timeout {
+            if this.rendered {
+                ok := true
+                break
+            }
             Sleep 5
-        return this.rendered
+        }
+
+        if ok
+            ; let the target finish its paste (and any second read) before we
+            ; touch the clipboard again; wait longer if someone else rendered it
+            Sleep this.renderedByTarget ? settle : settle * 3
+        else
+            Sleep 300               ; ^v may still land, so don't pull the clipboard away yet
+        return ok
     }
 
     ; --------------------------------------------------------------------------
@@ -230,18 +262,24 @@ class DRPaste {
     ; wants the text we promised. wParam is the clipboard format it asked for.
     ; --------------------------------------------------------------------------
     static OnRender(wParam, lParam, msg, hwnd) {
-        if (wParam != 13)   ; we only promised CF_UNICODETEXT
-            return          ; (returning nothing = let AHK/Windows handle it)
+        if (wParam != 13)
+            return
 
-        ; The requesting app already has the clipboard open, so we must NOT
-        ; call OpenClipboard here. Just supply the data.
-        DllCall("SetClipboardData", "UInt", 13, "Ptr", this.MakeText(this.text))
+        h := 0
+        try {
+            h := this.MakeText(this.text)
+        } catch as e {
+            this.lastError := e.Message " (" e.What ", line " e.Line ")"
+        }
 
-        ; Record the timing once per string, then signal PasteOne to move on.
-        if !this.rendered
-            this.timings.Push(A_TickCount - this.sendTick)
-        this.rendered := true
-        return 0            ; 0 = message handled
+        if h {
+            DllCall("SetClipboardData", "UInt", 13, "Ptr", h)   ; as in your original
+            if !this.rendered
+                this.timings.Push(A_TickCount - this.sendTick)
+            this.rendered := true
+        } else if !this.HasProp("lastError") || this.lastError = ""
+            this.lastError := "MakeText returned 0 (GlobalAlloc/GlobalLock failed)"
+        return 0
     }
 
     ; --------------------------------------------------------------------------
@@ -251,14 +289,22 @@ class DRPaste {
     ; clipboard before this could happen.)
     ; --------------------------------------------------------------------------
     static OnRenderAll(wParam, lParam, msg, hwnd) {
-        ; Unlike OnRender, here we must open the clipboard ourselves.
         if !DllCall("OpenClipboard", "Ptr", A_ScriptHwnd)
             return 0
-        ; Only supply data if we're still the owner (someone else may have
-        ; replaced the clipboard contents in the meantime).
-        if (DllCall("GetClipboardOwner", "Ptr") = A_ScriptHwnd)
-            DllCall("SetClipboardData", "UInt", 13, "Ptr", this.MakeText(this.text))
-        DllCall("CloseClipboard")
+
+        try {
+            if (DllCall("GetClipboardOwner", "Ptr") = A_ScriptHwnd) {
+                h := this.MakeText(this.text)
+                if h
+                    DllCall("SetClipboardData", "UInt", 13, "Ptr", h)   ; as in your original
+                else
+                    this.lastError := "OnRenderAll: MakeText returned 0 (GlobalAlloc/GlobalLock failed)"
+            }
+        } catch as e {
+            this.lastError := "OnRenderAll: " e.Message " (" e.What ", line " e.Line ")"
+        } finally {
+            DllCall("CloseClipboard")
+        }
         return 0
     }
 
@@ -267,13 +313,19 @@ class DRPaste {
     ; clipboard requires for CF_UNICODETEXT. Returns the memory handle.
     ; --------------------------------------------------------------------------
     static MakeText(s) {
-        ; StrPut with no buffer returns the length in characters, including
-        ; the terminating null. UTF-16 uses 2 bytes per character.
         bytes := StrPut(s, "UTF-16") * 2
         hMem := DllCall("GlobalAlloc", "UInt", 0x42, "UPtr", bytes, "Ptr")  ; GHND
-        p := DllCall("GlobalLock", "Ptr", hMem, "Ptr")   ; get a usable pointer
-        StrPut(s, p, "UTF-16")                           ; write the string
+        if !hMem
+            return 0
+        p := DllCall("GlobalLock", "Ptr", hMem, "Ptr")
+        if !p {
+            DllCall("GlobalFree", "Ptr", hMem)   ; safe here: never handed to the clipboard
+            return 0
+        }
+        StrPut(s, p, "UTF-16")
         DllCall("GlobalUnlock", "Ptr", hMem)
         return hMem          ; ownership passes to Windows via SetClipboardData
     }
 }
+
+Esc:: SoundBeep(), ExitApp()
