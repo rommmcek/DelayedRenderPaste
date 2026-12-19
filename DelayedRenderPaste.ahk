@@ -3,7 +3,7 @@
 /*
 ================================================================================
   DelayedRenderPaste.ahk - Reliable clipboard pasting for AutoHotkey v2
-        Made by Claude AI, Prompted by kunkel321, 11-11-2026 
+        Made by Claude AI, Prompted by kunkel321, 11-11-2026, modified by RRR
 ================================================================================
 
   THE PROBLEM
