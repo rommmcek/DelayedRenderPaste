@@ -76,27 +76,27 @@ Thread "Interrupt", 0
     var4 := "Clipboard text four.`n"
 
     loop 30 {
-    start := A_TickCount
-    ok := DRPaste.Paste(var1, var2, var3, var4)
-    total := A_TickCount - start
+        start := A_TickCount
+        ok := DRPaste.Paste(var1, var2, var3, var4)
+        total := A_TickCount - start
 
-    ; Build the debug report. Each timing is how long after its ^v the app
-    ; asked for the text (i.e., how long it took the app to start pasting).
-    report := ""
-    for i, ms in DRPaste.timings
-        report .= "#" i ": " ms " ms`n"
-    if ok
-        report .= "Total: " total " ms`n"
-    else
-        report .= "Stopped: item " (DRPaste.timings.Length + 1) " was never requested`n"
-    if !ok && DRPaste.lastError != ""
-        report .= "Last error: " DRPaste.lastError "`n"
+        ; Build the debug report. Each timing is how long after its ^v the app
+        ; asked for the text (i.e., how long it took the app to start pasting).
+        report := ""
+        for i, ms in DRPaste.timings
+            report .= "#" i ": " ms " ms`n"
+        if ok
+            report .= "Total: " total " ms`n"
+        else
+            report .= "Stopped: item " (DRPaste.timings.Length + 1) " was never requested`n"
+        if !ok && DRPaste.lastError != ""
+            report .= "Last error: " DRPaste.lastError "`n"
 
-    ; SendText types the text literally (no hotkey symbols like ^ or + get
-    ; interpreted), and each `n is sent as Enter, so the report appears as
-    ; separate lines right after the pasted text. Typing is fine here since
-    ; this is just debug output and doesn't use the clipboard at all.
-    drPaste.Paste(report)
+        ; SendText types the text literally (no hotkey symbols like ^ or + get
+        ; interpreted), and each `n is sent as Enter, so the report appears as
+        ; separate lines right after the pasted text. Typing is fine here since
+        ; this is just debug output and doesn't use the clipboard at all.
+        drPaste.Paste(report)
     }
 }
 
